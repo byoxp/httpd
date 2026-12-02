@@ -8,11 +8,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BINARY_PATH = ROOT_DIR / "build" / "byohttp"
 RESULT_PATH = ROOT_DIR / "result.json"
+PROJECT = "build-your-own-http-server"
+GRADER_VERSION = "2.0"
 
 
 def find_free_port() -> int:
@@ -117,24 +120,30 @@ def send_raw_request(port: int, raw: bytes, timeout: float = 2.0):
         return read_http_response(sock)
 
 
+def elapsed(start: float) -> float:
+    return round(time.monotonic() - start, 3)
+
+
 def make_test_result(name: str, passed: bool, message: str, expected: str = "", actual: str = ""):
-    res = {
+    # v2: status + reason (None on pass) + expected/actual (None when absent).
+    # duration_seconds is added by run_case.
+    return {
         "name": name,
-        "passed": passed,
-        "message": message,
+        "status": "pass" if passed else "fail",
+        "reason": None if passed else message,
+        "expected": expected or None,
+        "actual": actual or None,
     }
-    if expected:
-        res["expected"] = expected
-    if actual:
-        res["actual"] = actual
-    return res
 
 
 def run_case(name: str, fn):
+    start = time.monotonic()
     try:
-        return fn(name)
+        res = fn(name)
     except Exception as e:
-        return make_test_result(name, False, str(e), actual=type(e).__name__)
+        res = make_test_result(name, False, str(e), actual=type(e).__name__)
+    res["duration_seconds"] = elapsed(start)
+    return res
 
 
 def grade_stage_1():
@@ -204,7 +213,7 @@ def grade_stage_1():
     return {
         "id": "01-tcp-listen",
         "name": "Stage 1: TCP ソケットの待ち受けと最小レスポンス",
-        "passed": all(t["passed"] for t in tests),
+        "passed": all(t["status"] == "pass" for t in tests),
         "tests": tests,
     }
 
@@ -287,7 +296,7 @@ def grade_stage_2():
     return {
         "id": "02-request-routing",
         "name": "Stage 2: リクエスト行のパースとルーティング",
-        "passed": all(t["passed"] for t in tests),
+        "passed": all(t["status"] == "pass" for t in tests),
         "tests": tests,
     }
 
@@ -407,7 +416,7 @@ def grade_stage_3():
     return {
         "id": "03-static-files",
         "name": "Stage 3: 静的ファイル配信と Content-Type",
-        "passed": all(t["passed"] for t in tests),
+        "passed": all(t["status"] == "pass" for t in tests),
         "tests": tests,
     }
 
@@ -511,7 +520,7 @@ def grade_stage_4():
     return {
         "id": "04-post-body",
         "name": "Stage 4: リクエストボディと POST /echo",
-        "passed": all(t["passed"] for t in tests),
+        "passed": all(t["status"] == "pass" for t in tests),
         "tests": tests,
     }
 
@@ -617,7 +626,7 @@ def grade_stage_5():
     return {
         "id": "05-concurrency-keepalive",
         "name": "Stage 5: 並行処理と Keep-Alive 接続",
-        "passed": all(t["passed"] for t in tests),
+        "passed": all(t["status"] == "pass" for t in tests),
         "tests": tests,
     }
 
@@ -630,24 +639,122 @@ STAGE_RUNNERS = [
     ("05-concurrency-keepalive", grade_stage_5),
 ]
 
+# Stage id -> (title, test names). Titles must match the grade_stage_* functions.
+# Used to list every stage/test as build_error when the build fails.
+STAGE_META = {
+    "01-tcp-listen": (
+        "Stage 1: TCP ソケットの待ち受けと最小レスポンス",
+        ["basic_get_root", "multiple_sequential_requests", "empty_disconnect_resilience"],
+    ),
+    "02-request-routing": (
+        "Stage 2: リクエスト行のパースとルーティング",
+        ["routing_endpoints", "not_found_404", "method_not_allowed_405", "bad_request_400"],
+    ),
+    "03-static-files": (
+        "Stage 3: 静的ファイル配信と Content-Type",
+        [
+            "static_files_content_type",
+            "binary_and_large_file",
+            "directory_traversal_403",
+            "missing_and_directory_404",
+        ],
+    ),
+    "04-post-body": (
+        "Stage 4: リクエストボディと POST /echo",
+        ["post_echo_basic", "post_echo_split_body", "post_echo_empty_body", "post_echo_errors"],
+    ),
+    "05-concurrency-keepalive": (
+        "Stage 5: 並行処理と Keep-Alive 接続",
+        ["slow_client_nonblocking", "parallel_requests", "keepalive_and_close"],
+    ),
+}
+
+
+def to_v2_stage(raw_stage, duration_seconds: float):
+    tests = raw_stage["tests"]
+    passed = sum(1 for t in tests if t["status"] == "pass")
+    return {
+        "id": raw_stage["id"],
+        "title": raw_stage["name"],
+        "status": "pass" if passed == len(tests) else "fail",
+        "passed": passed,
+        "total": len(tests),
+        "tests": tests,
+        "duration_seconds": duration_seconds,
+    }
+
+
+def build_error_stage(stage_id: str):
+    title, test_names = STAGE_META[stage_id]
+    return {
+        "id": stage_id,
+        "title": title,
+        "status": "build_error",
+        "passed": 0,
+        "total": len(test_names),
+        "tests": [
+            {
+                "name": name,
+                "status": "build_error",
+                "reason": "build failed",
+                "expected": None,
+                "actual": None,
+                "duration_seconds": 0,
+            }
+            for name in test_names
+        ],
+        "duration_seconds": 0,
+    }
+
 
 def run_build():
+    start = time.monotonic()
     proc = subprocess.run(
         ["make", "build"],
         cwd=str(ROOT_DIR),
         capture_output=True,
         text=True,
     )
+    reason = None
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
-        return {"passed": False, "command": "make build", "error": err}
-    if not BINARY_PATH.exists():
-        return {
-            "passed": False,
-            "command": "make build",
-            "error": f"Binary not found at {BINARY_PATH}",
-        }
-    return {"passed": True, "command": "make build", "error": None}
+        reason = ((proc.stderr or proc.stdout).strip() or f"make build exited {proc.returncode}")[:1000]
+    elif not BINARY_PATH.exists():
+        reason = f"Binary not found at {BINARY_PATH}"
+    return {
+        "status": "error" if reason else "pass",
+        "reason": reason,
+        "duration_seconds": elapsed(start),
+    }
+
+
+def run_info():
+    env = os.environ
+    if env.get("GITHUB_ACTIONS") == "true":
+        environment = "github-actions"
+    elif env.get("CI") == "true":
+        environment = "other-ci"
+    else:
+        environment = "local"
+    commit = env.get("GITHUB_SHA")
+    if not commit:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                commit = proc.stdout.strip() or None
+        except (OSError, subprocess.TimeoutExpired):
+            commit = None
+    return {
+        "environment": environment,
+        "commit": commit,
+        "graded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "grader_version": GRADER_VERSION,
+    }
 
 
 def main():
@@ -655,56 +762,60 @@ def main():
     parser.add_argument("--stage", help="Run only the specified stage id")
     args = parser.parse_args()
 
+    start = time.monotonic()
     build_res = run_build()
+
+    stage_ids = [sid for sid, _ in STAGE_RUNNERS]
+    if args.stage:
+        if args.stage not in stage_ids:
+            print(f"Unknown stage id: {args.stage}", file=sys.stderr)
+            sys.exit(2)
+        stage_ids = [args.stage]
+    runners = [(sid, fn) for sid, fn in STAGE_RUNNERS if sid in stage_ids]
+
     stages = []
-
-    if build_res["passed"]:
-        runners = STAGE_RUNNERS
-        if args.stage:
-            runners = [(sid, fn) for sid, fn in STAGE_RUNNERS if sid == args.stage]
-            if not runners:
-                print(f"Unknown stage id: {args.stage}", file=sys.stderr)
-                sys.exit(2)
+    if build_res["status"] == "error":
+        stages = [build_error_stage(sid) for sid in stage_ids]
+    else:
         for _, fn in runners:
-            stages.append(fn())
+            stage_start = time.monotonic()
+            stages.append(to_v2_stage(fn(), elapsed(stage_start)))
 
-    total_stages = len(stages)
-    passed_stages = sum(1 for s in stages if s["passed"])
-    total_tests = sum(len(s["tests"]) for s in stages)
-    passed_tests = sum(1 for s in stages for t in s["tests"] if t["passed"])
-    overall_passed = build_res["passed"] and total_stages > 0 and passed_stages == total_stages
+    passed = sum(s["passed"] for s in stages)
+    total = sum(s["total"] for s in stages)
+    if build_res["status"] == "error":
+        status = "build_error"
+    elif passed == total and total > 0:
+        status = "pass"
+    else:
+        status = "fail"
 
     result = {
-        "schema_version": 1,
-        "passed": overall_passed,
+        "schema_version": 2,
+        "project": PROJECT,
+        "run": run_info(),
         "build": build_res,
-        "summary": {
-            "total_stages": total_stages,
-            "passed_stages": passed_stages,
-            "total_tests": total_tests,
-            "passed_tests": passed_tests,
-        },
+        "summary": {"status": status, "passed": passed, "total": total},
         "stages": stages,
+        "duration_seconds": elapsed(start),
     }
 
     RESULT_PATH.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    if not build_res["passed"]:
-        print(f"[BUILD FAILED]\n{build_res['error']}")
+    if build_res["status"] == "error":
+        print(f"[BUILD FAILED]\n{build_res['reason']}")
         sys.exit(1)
 
     for s in stages:
-        mark = "PASS" if s["passed"] else "FAIL"
-        print(f"[{mark}] {s['id']} - {s['name']}")
+        mark = "PASS" if s["status"] == "pass" else "FAIL"
+        print(f"[{mark}] {s['id']} - {s['title']}")
         for t in s["tests"]:
-            tmark = "  ok  " if t["passed"] else "  FAIL"
-            print(f"  {tmark} {t['name']}: {t['message']}")
+            tmark = "  ok  " if t["status"] == "pass" else "  FAIL"
+            reason = f": {t['reason']}" if t["reason"] else ""
+            print(f"  {tmark} {t['name']}{reason}")
 
-    print(
-        f"\nSummary: {passed_stages}/{total_stages} stages passed, "
-        f"{passed_tests}/{total_tests} tests passed."
-    )
-    sys.exit(0 if overall_passed else 1)
+    print(f"\nSummary: {passed}/{total} tests passed ({status}).")
+    sys.exit(0 if status == "pass" else 1)
 
 
 if __name__ == "__main__":
