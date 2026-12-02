@@ -1,0 +1,29 @@
+id: httpd
+project: build-your-own-http-server
+title: Build Your Own HTTP Server
+description: C11 と POSIX API を使い、ゼロから HTTP/1.1 サーバーを段階的に実装する教材。TCP の待ち受け、ルーティング、静的ファイル配信、POST、並行処理と Keep-Alive までを順番に実装する
+repo: byoxp/httpd
+language: C
+topics: [systems, networking, http]
+difficulty: intermediate
+prerequisites: C の基本（変数・条件分岐・ループ・関数・配列・ポインタ）、Linux の基本的なコマンド操作、TCP/IP の基礎知識
+stages:
+  - id: "01-tcp-listen"
+    title: TCP ソケットの待ち受けと最小レスポンス
+    doc: docs/01-tcp-listen.md
+  - id: "02-request-routing"
+    title: リクエスト行のパースとルーティング
+    doc: docs/02-request-routing.md
+  - id: "03-static-files"
+    title: 静的ファイル配信と Content-Type
+    doc: docs/03-static-files.md
+  - id: "04-post-body"
+    title: リクエストボディと POST /echo
+    doc: docs/04-post-body.md
+  - id: "05-concurrency-keepalive"
+    title: 並行処理と Keep-Alive 接続
+    doc: docs/05-concurrency-keepalive.md
+grader:
+  command: make test
+  result_file: result.json
+  result_schema: 2
